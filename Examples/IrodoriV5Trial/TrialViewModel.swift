@@ -109,6 +109,7 @@ final class TrialViewModel: ObservableObject {
     private let modelSource: IrodoriV5ModelSource
     private var downloadTask: Task<Void, Never>?
     private var downloadID: UUID?
+    private var patchNoticeShown = false
     var models: URL { activeModel?.url ?? documents.appendingPathComponent("Models") }
     private let library: IrodoriV5ReferenceLibrary
     private var engine: IrodoriV5Engine
@@ -149,6 +150,19 @@ final class TrialViewModel: ObservableObject {
     func refreshModels() {
         guard !busy else { return }
         let variants = IrodoriV5ModelVariant.allCases
+        // Patch the downloaded INT8 copy before any engine can load it.
+        // Manual copies and the FP16 bundle are left untouched.
+        if let int8 = store.installed(.int8) {
+            switch SingleFunctionTextConditionPatch.apply(to: int8.directory) {
+            case .patched, .alreadyPatched:
+                break
+            case .skipped(let message), .failed(let message):
+                if !patchNoticeShown {
+                    patchNoticeShown = true
+                    storageMessage = message
+                }
+            }
+        }
         let managed = variants.compactMap { store.installed($0) }
         downloaded = Dictionary(uniqueKeysWithValues: managed.map { ($0.variant, $0) })
         partial = Dictionary(uniqueKeysWithValues: variants.map { ($0, store.partialBytes(for: $0)) })
