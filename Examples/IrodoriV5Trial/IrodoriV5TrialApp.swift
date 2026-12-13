@@ -23,7 +23,7 @@ struct IrodoriV5TrialApp: App {
         }
         .defaultSize(width: 620, height: 800)
         #else
-        WindowGroup { TrialView(model: model) }
+        WindowGroup { TrialView(model: model).onOpenURL { model.handleExternalURL($0) } }
         #endif
     }
 }
