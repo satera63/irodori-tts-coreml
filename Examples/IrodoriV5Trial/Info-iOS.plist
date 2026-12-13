@@ -6,5 +6,16 @@
     <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>app.stackchan.pet.irodoriv5trial</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>irodoriv5</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
