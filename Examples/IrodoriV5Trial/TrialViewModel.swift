@@ -349,6 +349,41 @@ final class TrialViewModel: ObservableObject {
             : "事前ロードを中止しました。"
     }
 
+    func handleExternalURL(_ url: URL) {
+        guard url.scheme == "irodoriv5", url.host == "synthesize",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).compactMap { item in
+            item.value.map { (item.name, $0) }
+        })
+        guard let requestedText = query["text"], !requestedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            alert = AlertMessage(text: "連携URLに読み上げる文章がありません。")
+            return
+        }
+        guard !busy else {
+            alert = AlertMessage(text: "生成中です。終わってからもう一度開いてください。")
+            return
+        }
+        text = requestedText
+        style = query["style"] ?? ""
+        if let requestedSeed = query["seed"], UInt32(requestedSeed) != nil { seed = requestedSeed }
+        if let referenceTitle = query["referenceTitle"] {
+            if referenceTitle.isEmpty {
+                select(nil)
+            } else if let match = references.first(where: { $0.title == referenceTitle }) {
+                select(match)
+            } else {
+                alert = AlertMessage(text: "参照音声「\(referenceTitle)」がアプリに登録されていません。")
+                return
+            }
+        }
+        guard ready else {
+            status = "連携の文章を受け取りました。モデルを取得すると合成できます。"
+            return
+        }
+        status = "「音声生成」から受け取りました。合成します。"
+        synthesize()
+    }
+
     func synthesize() {
         run("音声を合成中…") {
             let request = try self.makeRequest(text: self.text, style: self.style, seed: self.seed, reference: self.selectedReference)
