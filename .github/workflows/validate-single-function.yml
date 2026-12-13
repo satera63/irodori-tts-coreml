@@ -1,0 +1,56 @@
+# フォーク satera63/irodori-tts-coreml の .github/workflows/ に
+# この内容でファイルを追加して手動実行する想定（pushは別途承認後）。
+# 前提: make_single_function.py と validate_single_function.swift を
+# リポジトリ直下（または Scripts/）へ置くこと。その場合は下のパスを合わせる。
+name: Validate single-function text-condition
+
+on:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download original text-condition (INT8) from Hugging Face
+        run: |
+          set -euo pipefail
+          base=https://huggingface.co/AILogDev/Irodori-TTS-v5-Small-MF-CoreML/resolve/v0.1.0/int8
+          mkdir -p work/model work/compare
+          curl -L --fail -o work/model/model.mil "$base/text-condition.mlmodelc/model.mil"
+          curl -L --fail -o work/model/metadata.json "$base/text-condition.mlmodelc/metadata.json"
+          curl -L --fail -o work/model/coremldata.bin "$base/text-condition.mlmodelc/coremldata.bin"
+          curl -L --fail -o work/model/analytics-coremldata.bin "$base/text-condition.mlmodelc/analytics/coremldata.bin"
+          curl -L --fail -o work/model/weight.bin "$base/text-condition.mlmodelc/weights/weight.bin"
+          curl -L --fail -o work/compare/speaker-condition.coremldata.bin "$base/speaker-condition.mlmodelc/coremldata.bin"
+          echo "600927884ed18c8f02ebfd8917fd311a2446e0f84f3685e0c92d39b59b75c1a5  work/model/weight.bin" | shasum -a 256 -c -
+
+      - name: Build single-function model
+        run: |
+          set -euo pipefail
+          # make_single_function.py は自身の場所を基準に model/ compare/ out/ を使う
+          cp make_single_function.py work/
+          python3 work/make_single_function.py
+          # 元モデルを比較用に組み立てる
+          mkdir -p work/original.mlmodelc/analytics work/original.mlmodelc/weights
+          cp work/model/model.mil work/model/metadata.json work/model/coremldata.bin work/original.mlmodelc/
+          cp work/model/analytics-coremldata.bin work/original.mlmodelc/analytics/coremldata.bin
+          cp work/model/weight.bin work/original.mlmodelc/weights/weight.bin
+          du -sh work/original.mlmodelc work/out/text-condition.mlmodelc
+
+      - name: Load and compare on macOS Core ML
+        run: |
+          swift validate_single_function.swift \
+            work/original.mlmodelc \
+            work/out/text-condition.mlmodelc
+
+      - name: Upload single-function model (small files only, weights excluded)
+        uses: actions/upload-artifact@v4
+        with:
+          name: text-condition-single-function-small-files
+          path: |
+            work/out/text-condition.mlmodelc/model.mil
+            work/out/text-condition.mlmodelc/metadata.json
+            work/out/text-condition.mlmodelc/coremldata.bin
+            work/out/text-condition.mlmodelc/analytics/coremldata.bin
