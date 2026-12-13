@@ -75,12 +75,12 @@ private final class TrialSession {
                                 bytes: properties.fileSize)
         if let referenceCache, referenceCache.0 == key { return referenceCache.1 }
         let waveform = try IrodoriV5Audio.readReference(url).samples
-        let condition = try speaker(waveform)
+        let condition = try speakerCondition(from: waveform)
         referenceCache = (key, condition)
         return condition
     }
 
-    private func speaker(_ waveform: [Float]) throws -> TrialCondition {
+    func speakerCondition(from waveform: [Float]) throws -> TrialCondition {
         let rms = sqrt(waveform.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(waveform.count))
         let peak = waveform.reduce(Float.zero) { max($0, abs($1)) }
         let gain = Float(min(pow(10, -16.0 / 20) / rms, 1 / Double(peak)))
@@ -285,7 +285,7 @@ public actor IrodoriV5Engine {
         var decoderMS = 0.0
         try Task.checkCancellation()
         if referenceURL != nil { firstSegmentProgress?(.reference) }
-        let speaker = try measure(&referenceMS) {
+        var speaker = try measure(&referenceMS) {
             try autoreleasepool { try referenceURL.map { try session.reference($0) } }
         }
         try Task.checkCancellation()
@@ -309,6 +309,7 @@ public actor IrodoriV5Engine {
         var latentFrames = 0
         var sampleCount = 0
         var samples: [Float] = []
+        var firstSegmentSamples: [Float]?
         while let part = pending.popLast() {
             try Task.checkCancellation()
             let text = try measure(&textMS) { try autoreleasepool { try session.text(part, delivery: delivery) } }
@@ -339,8 +340,31 @@ public actor IrodoriV5Engine {
                 }
                 sampleCount += segment.count
                 if retainAudio { samples.append(contentsOf: segment) }
+                // For multi-chunk synthesis without a reference voice, keep the
+                // first segment so its voice can condition later chunks.
+                if segments == 0, speaker == nil, referenceURL == nil,
+                   splitLongText, firstSegmentProgress == nil, !pending.isEmpty {
+                    firstSegmentSamples = Array(segment)
+                }
             }
             segments += 1
+            if speaker == nil, referenceURL == nil, !pending.isEmpty,
+               let firstSegmentSamples {
+                // Without this, each chunk invents its own voice and long
+                // readings can change speaker partway through. Derive the
+                // speaker condition from the first generated segment and
+                // reuse it for every remaining chunk. The context budget is
+                // safe: text/style are each at most 32 tokens and this
+                // condition is capped below, well under the 256-token DiT
+                // context. Duration prediction for later chunks also sees
+                // the same speaker condition as generation.
+                let audible = firstSegmentSamples.firstIndex(where: { abs($0) > 0.01 }) ?? 0
+                let audibleEnd = (firstSegmentSamples.lastIndex(where: { abs($0) > 0.01 }) ?? firstSegmentSamples.count - 1) + 1
+                let referenceSamples = Array(firstSegmentSamples[audible..<min(audibleEnd, audible + 12 * IrodoriV5Audio.sampleRate)])
+                speaker = try measure(&referenceMS) {
+                    try autoreleasepool { try session.speakerCondition(from: referenceSamples) }
+                }
+            }
             longestTextTokens = max(longestTextTokens, text.tokens)
             latentFrames += frames
             if firstSegmentProgress != nil { break }
