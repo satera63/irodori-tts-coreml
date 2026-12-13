@@ -293,7 +293,9 @@ public actor IrodoriV5Engine {
         try Task.checkCancellation()
         firstSegmentProgress?(.text)
         let maximumContext = session.models.manifest.ditFunctions.map(\.context).max() ?? 96
-        let capacity = min(session.models.manifest.textTokenCapacity ?? TrialEmbeddings.slots,
+        // Avoid the text64 multi-function model, which fails to load on some iOS versions.
+        // Split long text into short chunks that use the main text-condition function.
+        let capacity = min(TrialEmbeddings.slots,
                            maximumContext - (speaker?.tokens ?? 0) - (style?.tokens ?? 0))
         var pending = try measure(&textMS) {
             splitLongText ? Array(try session.tokenizer.chunks(prompt, tokenLimit: capacity, delivery: delivery).reversed()) : [prompt]
