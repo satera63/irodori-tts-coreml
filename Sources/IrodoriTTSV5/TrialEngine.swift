@@ -44,10 +44,13 @@ private final class TrialSession {
         let ids = try tokenizer.encode(prompt, delivery: delivery)
         if let lastText, lastText.ids == ids { return lastText.condition }
         lastText = nil
-        let wide = ids.count > TrialEmbeddings.slots && models.manifest.textTokenCapacity == 64
-        let model = try models.model("text-condition", units: .cpuOnly, function: wide ? "text64" : nil, slot: "text")
-        let encoded = try textEmbeddings.encode(ids, with: model, slots: wide ? 64 : TrialEmbeddings.slots)
-        if !wide { lastText = (ids, encoded) }
+        // The downloaded INT8 text-condition is patched to a single-function
+        // (main, 32-token) model in the trial app, and long text is chunked
+        // to TrialEmbeddings.slots before reaching here. Never select the
+        // text64 function, even though the bundle manifest still says 64.
+        let model = try models.model("text-condition", units: .cpuOnly, function: nil, slot: "text")
+        let encoded = try textEmbeddings.encode(ids, with: model, slots: TrialEmbeddings.slots)
+        lastText = (ids, encoded)
         return encoded
     }
 
