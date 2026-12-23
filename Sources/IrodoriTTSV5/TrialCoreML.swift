@@ -12,12 +12,33 @@ final class TrialModels {
     }
 
     let root: URL
+    let ditDirectory: URL
+    let distillation: IrodoriV5Distillation?
     let manifest: TrialModelManifest
     private let componentOverrides: URL?
-    // These INT8 graphs share the original weights. Keep only one active
-    // specialization per base graph, within the original two-model DiT LRU.
+    // The INT8 graphs share the original weight file.
     private var compactPlans = [TrialModelManifest.Function]()
     private var useBasePlan = false
+    private var allowShortPlan: Bool {
+        distillation?.standalone == true && distillation?.accelerated == true &&
+            ProcessInfo.processInfo.physicalMemory >= 7 * 1024 * 1024 * 1024
+    }
+    private(set) var flexibleURL: URL?
+    private var padded = [String: URL]()
+    var warmedPads = Set<Int>()
+    private(set) var padWidths = [Int]()
+    var hasPads: Bool { padWidths.contains(80) }
+    private(set) var usedFlexibleDecoder = false
+
+    func disableFlexibleDecoder() {
+        flexibleURL = nil
+        padded.removeAll()
+        padWidths.removeAll()
+        cached["pad"] = nil
+        cached["flexible"] = nil
+    }
+
+    func didDecodeFlexibly() { usedFlexibleDecoder = true }
     private var cached = [String: [Entry]]()
     private(set) var loadMS = 0.0
     private var usedANE = false
@@ -28,17 +49,34 @@ final class TrialModels {
         return usedGPU ? "CPU + GPU" : nil
     }
 
-    init(root: URL, componentOverrides: URL? = nil, useCompactPlans: Bool = false) throws {
+    init(root: URL, componentOverrides: URL? = nil, useCompactPlans: Bool = false,
+         distillation: IrodoriV5Distillation? = nil) throws {
         self.root = root
+        self.distillation = distillation
+        self.ditDirectory = distillation?.generatorDirectory ?? root
         self.componentOverrides = componentOverrides
+        let standalone = distillation?.standalone == true
+        if let distillation {
+            guard distillation.isInstalled, standalone ? distillation.directory == root :
+                    try TrialModelManifest.load(from: root).isINT8 else {
+                throw IrodoriV5Error.model("INT8 と選択した DeNA モデルの配置を確認してください。")
+            }
+        }
         let files = FileManager.default
-        let definition = (componentOverrides?.appendingPathComponent("manifest.json"))
+        let definition = ((distillation?.generatorDirectory ?? componentOverrides)?.appendingPathComponent("manifest.json"))
             .flatMap { files.fileExists(atPath: $0.path) ? $0 : nil }
-        manifest = try TrialModelManifest.load(from: root, definition: definition)
-        let original = root.appendingPathComponent("dit.mlmodelc/weights/weight.bin")
+        manifest = try TrialModelManifest.load(from: root, definition: definition, standalonePDD2: standalone)
+        if let steps = manifest.pddSteps {
+            guard let mode = distillation?.generator, mode != .mf, mode.steps == steps else {
+                throw IrodoriV5Error.model("PDD のステップ数が一致しません。")
+            }
+        } else if distillation?.generatorDirectory != nil {
+            throw IrodoriV5Error.model("PDD の構成が見つかりません。")
+        }
+        let original = ditDirectory.appendingPathComponent("dit.mlmodelc/weights/weight.bin")
         var checkedOriginal = false
         for shape in manifest.ditFunctions where shape.name != "dit" {
-            let directory = root.appendingPathComponent("\(shape.name).mlmodelc/weights")
+            let directory = ditDirectory.appendingPathComponent("\(shape.name).mlmodelc/weights")
             let destination = directory.appendingPathComponent("weight.bin")
             let exists = files.fileExists(atPath: destination.path)
             if manifest.isINT8, let digest = manifest.sharedDiTSHA256 {
@@ -64,11 +102,44 @@ final class TrialModels {
                 catch { if !files.fileExists(atPath: destination.path) { throw error } }
             }
         }
-        #if os(iOS) && !targetEnvironment(macCatalyst)
-        if useCompactPlans, manifest.isINT8 {
+        if let ext = distillation, ext.accelerated,
+           let graph = ext.flexibleDecoder, let source = ext.decoderDirectory {
+            let weights = graph.appendingPathComponent("weights")
+            let target = weights.appendingPathComponent("weight.bin")
+            let shared = source.appendingPathComponent("weights/weight.bin")
+            if !files.fileExists(atPath: target.path) {
+                try? files.createDirectory(at: weights, withIntermediateDirectories: true)
+                try? files.linkItem(at: shared, to: target)
+            }
+            var a = stat(), b = stat()
+            if lstat(shared.path, &a) == 0, lstat(target.path, &b) == 0,
+               a.st_dev == b.st_dev, a.st_ino == b.st_ino {
+                flexibleURL = graph
+                // Polyphase Conv2D changes the transpose-convolution weight layout.
+                // Keep this pack separate from the original wave/exact/Pads links.
+                let phase = ext.directory.appendingPathComponent("PhasePads")
+                let packed = phase.appendingPathComponent("pad384f48.mlmodelc/weights/weight.bin")
+                if files.fileExists(atPath: packed.path),
+                   (try? Self.verifyWeights(packed, digest: Self.phaseDigest)) != nil {
+                    padded = Self.resolvePads(in: phase, sharing: packed)
+                }
+                // Each width keeps its own GPU working buffers even with shared weights.
+                // Keep both selected plans warm, including when crossing a segment boundary.
+                if ext.compactMemory, padded["pad384f48"] != nil, padded["pad384f80"] != nil {
+                    padWidths = [48, 80]
+                } else {
+                    if padded.count != Self.padSizes.count {
+                        padded = Self.resolvePads(in: ext.directory.appendingPathComponent("Pads"), sharing: shared)
+                    }
+                    padWidths = Self.padSizes.filter { padded["pad384f" + String($0)] != nil }
+                }
+            }
+        }
+        if useCompactPlans || distillation?.accelerated == true, manifest.isINT8, distillation?.compactMemory != true || allowShortPlan {
             for (frames, context) in [(64, 96), (128, 32)] {
+                if distillation?.accelerated == true && frames != 64 { continue }
                 let name = "dit-f\(frames)k\(context)"
-                let directory = root.appendingPathComponent(name + ".mlmodelc")
+                let directory = ditDirectory.appendingPathComponent(name + ".mlmodelc")
                 guard ["coremldata.bin", "model.mil"].allSatisfy({
                     files.fileExists(atPath: directory.appendingPathComponent($0).path)
                 }) else { continue }
@@ -83,8 +154,34 @@ final class TrialModels {
                 compactPlans.append(.init(frames: frames, context: context, name: name))
             }
         }
-        #endif
         Self.shareIdenticalDecoderWeights(in: root)
+    }
+
+    private static let padSizes = [32, 48, 56, 64, 80, 120]
+    private static let phaseDigest = "67c3b01f64a5bc6890f2f23aaaac49126bd2bafd0fe1f0ba7b8b6efa7e0ad8b4"
+
+    static func resolvePads(in directory: URL, sharing shared: URL) -> [String: URL] {
+        let files = FileManager.default
+        var source = stat()
+        guard lstat(shared.path, &source) == 0, source.st_mode & S_IFMT == S_IFREG else { return [:] }
+        var result = [String: URL]()
+        for width in padSizes {
+            let name = "pad384f" + String(width)
+            let folder = directory.appendingPathComponent(name + ".mlmodelc")
+            guard ["model.mil", "coremldata.bin"].allSatisfy({
+                files.fileExists(atPath: folder.appendingPathComponent($0).path)
+            }) else { continue }
+            let blob = folder.appendingPathComponent("weights/weight.bin")
+            if !files.fileExists(atPath: blob.path) {
+                try? files.createDirectory(at: blob.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? files.linkItem(at: shared, to: blob)
+            }
+            var linked = stat()
+            if lstat(blob.path, &linked) == 0, linked.st_dev == source.st_dev, linked.st_ino == source.st_ino {
+                result[name] = folder
+            }
+        }
+        return result
     }
 
     private static func verifyWeights(_ url: URL, digest: String) throws {
@@ -119,10 +216,23 @@ final class TrialModels {
         cached["decoder1"]?.first { $0.name == "decoder-stage1" && $0.function == "f28" }?.model
     }
 
+    private var fastWave: FastDecoder?
+
+    func fastDecoder(root: URL) throws -> FastDecoder {
+        if let fastWave { return fastWave }
+        let start = monotonicMS()
+        defer { loadMS += monotonicMS() - start }
+        let url = try IrodoriV5Decoder.fastANE.verifiedGraph(in: root)
+        let decoder = try FastDecoder(url: url)
+        fastWave = decoder
+        return decoder
+    }
+
     func resetLoadTimer() {
         loadMS = 0
         usedANE = false
         usedGPU = false
+        usedFlexibleDecoder = false
     }
 
     static func shareIdenticalDecoderWeights(in root: URL) {
@@ -152,6 +262,23 @@ final class TrialModels {
     func selectDiT(frames: Int, context: Int, preparing: Bool) throws -> (TrialModelManifest.Function, MLModel) {
         guard let base = manifest.ditFunctions.first(where: { $0.frames >= frames && $0.context >= context }) else {
             throw IrodoriV5Error.input("文章を短くするか、参照音声を30秒以内にしてください。")
+        }
+        // Use one plan for both plain text and reference-conditioned normal sentences.
+        // Keep the short plan independent of the long-input cache.
+        if distillation?.accelerated == true {
+            if let plan = compactPlans.first(where: { $0.frames == 64 && $0.frames >= frames && $0.context >= context }) {
+                do { return (plan, try ditModel(plan)) }
+                catch {
+                    try Task.checkCancellation()
+                    compactPlans.removeAll { $0.name == plan.name }
+                }
+            }
+            // At most three resident graphs: short, regular and extended.
+            // The last covers both long sentences and larger reference contexts.
+            let plan = base.context <= 96 ? base : (manifest.ditFunctions.last(where: {
+                $0.frames >= frames && $0.context >= context
+            }) ?? base)
+            return (plan, try ditModel(plan))
         }
         // An explicit preload can reselect the short plan after a longer reply.
         // During generation, only promote to wider frame counts or the full
@@ -215,7 +342,9 @@ final class TrialModels {
         }
         if let slot {
             // Keep the common short and normal shapes ready without retaining every specialization.
-            let limit = (slot == "decoder1" || slot == "decoder2") ? 3 : 2
+            let keepThird = slot == "dit" && distillation?.accelerated == true && (distillation?.compactMemory != true || !compactPlans.isEmpty)
+            let limit = slot == "pad" ? padWidths.count
+                : ((keepThird || slot == "decoder1" || slot == "decoder2") ? 3 : 2)
             if entries.count >= limit { entries.removeFirst() }
             cached[slot] = entries
         }
@@ -229,8 +358,20 @@ final class TrialModels {
         }
         let filename = name + ".mlmodelc"
         let candidate = componentOverrides?.appendingPathComponent(filename)
-        let url = candidate.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-            ?? root.appendingPathComponent(filename)
+        let url: URL
+        if let pad = padded[name] {
+            url = pad
+        } else if name == "exact384", let flexibleURL {
+            url = flexibleURL
+        } else if let directory = distillation?.generatorDirectory,
+           name.hasPrefix("dit") || name.hasSuffix("-condition") || name == "text-speed" || name == "duration-speed" {
+            url = directory.appendingPathComponent(filename)
+        } else if let ext = distillation, name == ext.decoder.filename, let directory = ext.decoderDirectory {
+            url = directory
+        } else {
+            url = candidate.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+                ?? root.appendingPathComponent(filename)
+        }
         let model: MLModel
         #if TRIAL_SELF_TEST
         print("Irodori Core ML load \(name) \(function ?? "main") \(units.rawValue)")
@@ -299,8 +440,8 @@ struct TrialCondition {
     let id = UUID()
     let tokens: Int
     let state: [Float]
-    let keys: [Float16]
-    let values: [Float16]
+    let keys: Attention
+    let values: Attention
 
     init(prediction: MLFeatureProvider, tokens: Int) throws {
         self.tokens = tokens
@@ -315,45 +456,70 @@ struct TrialCondition {
         let source = encoded.dataPointer.assumingMemoryBound(to: Float16.self)
         let rowStride = strides[strides.count - 2]
         let columnStride = strides[strides.count - 1]
-        state = (0..<(rows * columns)).map { index in
-            Float(source[index / columns * rowStride + index % columns * columnStride])
+        if columnStride == 1 && rowStride == columns {
+            state = (0..<(rows * columns)).map { Float(source[$0]) }
+        } else {
+            state = (0..<(rows * columns)).map { index in
+                Float(source[index / columns * rowStride + index % columns * columnStride])
+            }
         }
-        keys = try Self.pack(trialOutput(prediction, name: "keys"), tokens: tokens)
-        values = try Self.pack(trialOutput(prediction, name: "values"), tokens: tokens)
+        keys = try Attention(trialOutput(prediction, name: "keys"), tokens: tokens)
+        values = try Attention(trialOutput(prediction, name: "values"), tokens: tokens)
     }
 
-    private static func pack(_ array: MLMultiArray, tokens: Int) throws -> [Float16] {
-        let dimensions = array.shape.map(\.intValue)
-        guard array.dataType == .float16, dimensions.count == 4,
-              dimensions[0] == 12, dimensions[1] == 20, dimensions[2] >= tokens, dimensions[3] == 64 else {
-            throw IrodoriV5Error.model("音声条件のモデル出力が一致しません。")
+    // Keep the encoder output alive through the synchronous DiT input copy.
+    // Wide reference tensors are compacted once to avoid retaining unused rows.
+    struct Attention {
+        private let data: MLMultiArray
+        private let strides: [Int]
+        private let tokens: Int
+
+        init(_ array: MLMultiArray, tokens: Int) throws {
+            let shape = array.shape.map(\.intValue)
+            guard array.dataType == .float16, shape.count == 4, shape[0] == 12,
+                  shape[1] == 20, tokens > 0, shape[2] >= tokens, shape[3] == 64 else {
+                throw IrodoriV5Error.model("音声条件のモデル出力が一致しません。")
+            }
+            self.tokens = tokens
+            let sourceStrides = array.strides.map(\.intValue)
+            if shape[2] > 64 && shape[2] > tokens * 2 {
+                let compact = try trialArray([12,20,tokens,64])
+                Self.copy(array, strides: sourceStrides, tokens: tokens, into: compact, width: tokens, offset: 0)
+                data = compact
+                strides = compact.strides.map(\.intValue)
+            } else {
+                data = array
+                strides = sourceStrides
+            }
         }
-        let strides = array.strides.map(\.intValue)
-        let start = array.dataPointer.assumingMemoryBound(to: Float16.self)
-        var packed = [Float16](repeating: 0, count: 12 * 20 * tokens * 64)
-        packed.withUnsafeMutableBufferPointer { buffer in
-            let base = buffer.baseAddress!
+
+        func copy(into output: MLMultiArray, width: Int, offset: Int) {
+            Self.copy(data, strides: strides, tokens: tokens, into: output, width: width, offset: offset)
+        }
+
+        private static func copy(_ data: MLMultiArray, strides: [Int], tokens: Int,
+                                 into output: MLMultiArray, width: Int, offset: Int) {
+            let start = data.dataPointer.assumingMemoryBound(to: Float16.self)
+            let base = output.dataPointer.assumingMemoryBound(to: Float16.self) + offset * 64
             for layer in 0..<12 {
                 for head in 0..<20 {
+                    let source = start + layer * strides[0] + head * strides[1]
+                    let target = base + (layer * 20 + head) * width * 64
                     if strides[2] == 64 && strides[3] == 1 {
-                        let source = start + layer * strides[0] + head * strides[1]
-                        let target = base + (layer * 20 + head) * tokens * 64
-                        memcpy(target, source, tokens * 64 * MemoryLayout<Float16>.stride)
-                        continue
-                    }
-                    for token in 0..<tokens {
-                        let source = start + layer * strides[0] + head * strides[1] + token * strides[2]
-                        let target = base + ((layer * 20 + head) * tokens + token) * 64
-                        if strides[3] == 1 {
-                            memcpy(target, source, 64 * MemoryLayout<Float16>.stride)
-                        } else {
-                            for column in 0..<64 { target[column] = source[column * strides[3]] }
+                        target.update(from: source, count: tokens * 64)
+                    } else {
+                        for token in 0..<tokens {
+                            let row = source + token * strides[2]
+                            if strides[3] == 1 {
+                                (target + token * 64).update(from: row, count: 64)
+                            } else {
+                                for c in 0..<64 { target[token * 64 + c] = row[c * strides[3]] }
+                            }
                         }
                     }
                 }
             }
         }
-        return packed
     }
 }
 

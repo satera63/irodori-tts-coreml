@@ -34,6 +34,25 @@ private struct LicenseView: View {
                     document("Descript Audio Codec", "LICENSES/Descript-MIT.txt", "MIT")
                     document("変換元のバージョンと設定", "V5/provenance.json")
                 }
+                Section("Aratako Fast Decoder · 24 kHz") {
+                    Text("非公式の試用版です。音声復元部を Core ML に変換しました。Fast Decoder は FP16 で推論し、波形の復元に Accelerate を使用します。")
+                    Link("Aratako · Fast Decoder", destination: URL(string: "https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder")!)
+                    document("Fast Decoder の出典と変更", "LICENSES/FastDecoder-NOTICE.txt")
+                    document("Aratako", "LICENSES/MIT.txt", "MIT")
+                    document("上流由来部分", "LICENSES/Apache-2.0.txt", "Apache 2.0")
+                }
+                Section("DeNA · PDD2 と追加モデル") {
+                    document("PDD2 単体版の出典", "LICENSES/PDD2-NOTICE.txt")
+                    document("PDD2 単体版の変換情報", "LICENSES/PDD2-provenance.json")
+                    Text("PDD の重みは INT8、48 kHz の蒸留デコーダーは FP16 に変換しています。")
+                    document("DeNA版の出典と変換内容", "LICENSES/DeNA-NOTICE.txt")
+                    document("PDD 2ステップ", "LICENSES/DeNA-PDD2.txt", "MIT")
+                    document("PDD 4ステップ", "LICENSES/DeNA-PDD4.txt", "MIT")
+                    document("蒸留デコーダー", "LICENSES/DeNA-Decoder.txt", "MIT / Apache 2.0")
+                    Link("PDD 2ステップ", destination: URL(string: "https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-2step")!)
+                    Link("PDD 4ステップ", destination: URL(string: "https://huggingface.co/dena-ai/Irodori-TTS-v5-Small-PDD-4step")!)
+                    Link("蒸留デコーダー", destination: URL(string: "https://huggingface.co/dena-ai/Semantic-DACVAE-Japanese-32dim-Distilled-Decoder")!)
+                }
                 Section("サンプルアプリと Swift SDK") {
                     document("アプリと SDK のライセンス", "LICENSE", "Apache 2.0")
                     document("著作権表示と変更内容", "NOTICE")
